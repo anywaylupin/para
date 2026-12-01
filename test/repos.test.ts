@@ -225,6 +225,13 @@ describe("syncRepos", () => {
       await syncRepos(env);
       const patched = (await writes(calls)).filter((w) => w.path.endsWith("page-site"));
       expect(patched).toHaveLength(0);
+
+      // A manual sync from the row rewrites it anyway, so a column cleared in Notion comes back.
+      const forced = fakeApis();
+      await syncRepos(env, new Date(), "page-site");
+      const rewritten = (await writes(forced)).filter((w) => w.path.endsWith("page-site"));
+      expect(rewritten).toHaveLength(1);
+      expect(rewritten[0]?.body["properties"]).toHaveProperty("Description");
     } finally {
       ROWS["repos-ds"][0] = saved;
     }

@@ -1,7 +1,7 @@
 import { type Client, type PageObjectResponse, type UpdatePageParameters } from "@notionhq/client";
 import type { Env } from "./env";
 import { graphql } from "./github";
-import { logFailure, notionClient, queryAll, richText, text } from "./notion";
+import { logFailure, notionClient, queryAll, richText, sameId, text } from "./notion";
 import { ApiError } from "./providers/types";
 import { throttle } from "./throttle";
 
@@ -343,8 +343,9 @@ type Write = () => Promise<unknown>;
  *
  * Your own repos get rows created; repos you track by Key are updated; a repo that disappears is marked Deprecated.
  * A row is only written when its synced columns changed since the last run, tracked in KV.
+ * `forcePageId` is the row a manual sync came from: it is written first and always, so a column cleared in Notion comes back.
  */
-export async function syncRepos(env: Env, now = new Date()): Promise<void> {
+export async function syncRepos(env: Env, now = new Date(), forcePageId?: string): Promise<void> {
   if (!env.REPOS_DATA_SOURCE_ID) return;
   if (!env.GITHUB_TOKEN) {
     console.error("repo sync skipped: GITHUB_TOKEN is not set");
@@ -384,11 +385,13 @@ export async function syncRepos(env: Env, now = new Date()): Promise<void> {
     const iconStale =
       icon !== undefined && (privatePath !== undefined || urlOf(page?.icon) !== icon.external.url);
     const coverStale = cover !== undefined && urlOf(page?.cover) !== (cover?.external.url ?? null);
-    if (page && snapshot[key] === props && !iconStale && !coverStale) continue;
+    const forced = sameId(page?.id, forcePageId);
+    if (page && !forced && snapshot[key] === props && !iconStale && !coverStale) continue;
     const synced = { "Last synced": { date: { start: nowIso } } };
     const token = env.GITHUB_TOKEN;
     const finalIcon = () => resolveIcon(notion, token, repo, icon, privatePath);
-    repoWrites.push({
+    // The forced row goes first so the write budget cannot skip it.
+    repoWrites[forced ? "unshift" : "push"]({
       key,
       props,
       cost: privatePath ? 4 : 1,
