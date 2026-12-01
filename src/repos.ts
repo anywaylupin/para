@@ -273,6 +273,68 @@ function ownedBySync(
   return file.type === "external" && prefixes.some((p) => file.external.url.startsWith(p));
 }
 
+/**
+ * The icon and cover sync may set on a row; an icon or cover you picked yourself is never replaced.
+ *
+ * A private repo's icon file is uploaded (privatePath); the page then holds a Notion file, which sync treats as yours.
+ */
+function visuals(page: PageObjectResponse | undefined, repo: Repo) {
+  const icon = !page || ownedBySync(page.icon, [FAVICON, AVATAR, RAW]) ? repoIcon(repo) : undefined;
+  const cover = !page || ownedBySync(page.cover, COVERS) ? repoCover(repo) : undefined;
+  const privatePath = icon && repo.isPrivate ? iconPath(repo) : undefined;
+  return { icon, cover, privatePath };
+}
+
+/** The icon to write; an upload that fails falls back to the avatar, so the row is still written. */
+async function resolveIcon(
+  notion: Client,
+  token: string,
+  repo: Repo,
+  icon: ReturnType<typeof repoIcon> | undefined,
+  privatePath: string | undefined,
+) {
+  if (!privatePath) return icon;
+  return uploadIcon(notion, token, repo, privatePath).catch((error: unknown) => {
+    logFailure(error);
+    return icon;
+  });
+}
+
+/**
+ * Syncs one Repos row now, for the sync button: always writes, with no snapshot check and no write budget.
+ *
+ * Returns false when the row has no valid Key. A repo GitHub no longer shows is marked Deprecated.
+ * shortcut: Forked from is left as is, since linking it needs every row; the next scheduled sync sets it.
+ */
+export async function syncRepoPage(
+  env: Env,
+  page: PageObjectResponse,
+  now = new Date(),
+): Promise<boolean> {
+  const key = text(page.properties["Key"]).trim();
+  if (!env.GITHUB_TOKEN || !REPO_KEY.test(key)) return false;
+  const notion = notionClient(env);
+  const repo = (await lookup(env.GITHUB_TOKEN, [key])).get(key);
+  if (!repo) {
+    await notion.pages.update({
+      page_id: page.id,
+      properties: { Status: { status: { name: "Deprecated" } } },
+    });
+    return true;
+  }
+  const { icon, cover, privatePath } = visuals(page, repo);
+  await notion.pages.update({
+    page_id: page.id,
+    ...(icon && { icon: await resolveIcon(notion, env.GITHUB_TOKEN, repo, icon, privatePath) }),
+    ...(cover !== undefined && { cover }),
+    properties: {
+      ...repoProperties(repo, new Map()),
+      "Last synced": { date: { start: now.toISOString() } },
+    },
+  });
+  return true;
+}
+
 /** A pending Notion write, run later in budget order. */
 type Write = () => Promise<unknown>;
 
@@ -316,28 +378,16 @@ export async function syncRepos(env: Env, now = new Date()): Promise<void> {
     const key = repo.nameWithOwner.toLowerCase();
     const properties = repoProperties(repo, rowIds);
     const page = rows.get(key);
-    // An icon or cover you picked yourself is never replaced.
-    const icon =
-      !page || ownedBySync(page.icon, [FAVICON, AVATAR, RAW]) ? repoIcon(repo) : undefined;
-    const cover = !page || ownedBySync(page.cover, COVERS) ? repoCover(repo) : undefined;
+    const { icon, cover, privatePath } = visuals(page, repo);
     const props = JSON.stringify(properties);
     // Checked against the page itself, so a missing or removed icon is restored even when nothing else changed.
-    // A private repo's icon file is uploaded; the page then holds a Notion file, which sync treats as yours.
-    const privatePath = icon && repo.isPrivate ? iconPath(repo) : undefined;
     const iconStale =
       icon !== undefined && (privatePath !== undefined || urlOf(page?.icon) !== icon.external.url);
     const coverStale = cover !== undefined && urlOf(page?.cover) !== (cover?.external.url ?? null);
     if (page && snapshot[key] === props && !iconStale && !coverStale) continue;
     const synced = { "Last synced": { date: { start: nowIso } } };
     const token = env.GITHUB_TOKEN;
-    // An upload that fails falls back to the avatar, so the row is still written.
-    const finalIcon = async () =>
-      privatePath
-        ? await uploadIcon(notion, token, repo, privatePath).catch((error: unknown) => {
-            logFailure(error);
-            return icon;
-          })
-        : icon;
+    const finalIcon = () => resolveIcon(notion, token, repo, icon, privatePath);
     repoWrites.push({
       key,
       props,

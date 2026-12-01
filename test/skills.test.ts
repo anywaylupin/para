@@ -1,4 +1,4 @@
-import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext } from "cloudflare:test";
 import type { PageObjectResponse } from "@notionhq/client";
 import { describe, expect, it } from "vitest";
 import { agentsOf, frontmatter, pluginManifest, syncSkills, targetOf } from "../src/skills";
@@ -251,20 +251,42 @@ describe("syncSkills", () => {
 });
 
 describe("sync route on a Skills row", () => {
-  it("runs the skills sync", async () => {
-    fakeApis([row("1f2e3d4c-5b6a-4789-8abc-def012345678", { source: "acme/agent-skills" })]);
-    const ctx = createExecutionContext();
-    const res = await handleSync(
+  const click = () =>
+    handleSync(
       new Request("https://para.test/sync", {
         method: "POST",
         headers: { "x-para-key": "test-sync-secret" },
         body: JSON.stringify({ page_id: "1f2e3d4c-5b6a-4789-8abc-def012345678" }),
       }),
       env,
-      ctx,
+      createExecutionContext(),
     );
+
+  it("writes the clicked row before answering, even when every value matches", async () => {
+    const current = row("1f2e3d4c-5b6a-4789-8abc-def012345678", {
+      source: "acme/agent-skills",
+      slug: "frontend-design",
+    });
+    current.properties.Description = rt("Build distinctive interfaces");
+    current.properties.GitHub.url = "https://github.com/acme/agent-skills";
+    current.properties.Stars.number = 12;
+    const calls = fakeApis([current]);
+    const res = await click();
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ source: "skills" });
-    await waitOnExecutionContext(ctx);
+    const written = await patches(calls);
+    expect(written).toHaveLength(1);
+    expect(written[0]?.body["properties"]).toMatchObject({
+      Description: { rich_text: [{ text: { content: "Build distinctive interfaces" } }] },
+      GitHub: { url: "https://github.com/acme/agent-skills" },
+      Stars: { number: 12 },
+    });
+    // Slug was set, so it stays yours.
+    expect(written[0]?.body["properties"]).not.toHaveProperty("Slug");
+  });
+
+  it("answers 422 for a row with no GitHub source", async () => {
+    fakeApis([row("1f2e3d4c-5b6a-4789-8abc-def012345678", { source: "not a repo" })]);
+    expect((await click()).status).toBe(422);
   });
 });

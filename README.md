@@ -141,11 +141,13 @@ Both follow the filing guide in the template's Field Guide, find your System dat
 ## Sync a row now
 
 `POST /sync` syncs one row right away instead of waiting for its cron turn.
-An Infra row is checked on its own; a Repos or Skills row runs the whole repo or skills sync, which costs about the same.
+A Repos or Skills row is synced on its own and written before the response, with every synced column rewritten even when nothing changed.
+Your own icon, cover, Slug, Marketplace and hand-picked Agents still stay. Forked from is set by the next scheduled sync.
 It stays off until you set the `SYNC_SECRET` Worker secret to a long random string.
 
 Every request needs the header `x-para-key: <SYNC_SECRET>` and a JSON body that is either a Notion button webhook or `{ "page_id": "<page id>" }`.
-It answers 200 at once, because Notion buttons treat any other status as a failure, and updates the row a few seconds later.
+For a Repos or Skills row it answers 200 once the row is written, 422 when the row has no GitHub Key or Source to sync, and 502 when GitHub or Notion fails.
+For an Infra row it answers 200 at once, because an http check can take 20 seconds, and updates the row a few seconds later.
 It refuses pages outside your Infra, Repos and Skills data sources, and Infra rows without Monitor ticked.
 
 To add a sync button in Notion:

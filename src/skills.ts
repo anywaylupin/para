@@ -1,4 +1,4 @@
-import type { PageObjectResponse } from "@notionhq/client";
+import type { Client, PageObjectResponse } from "@notionhq/client";
 import type { Env } from "./env";
 import { graphql } from "./github";
 import { logFailure, notionClient, queryAll, richText, text } from "./notion";
@@ -141,28 +141,8 @@ function marketplaceName(json: string | null | undefined): string | undefined {
   }
 }
 
-/**
- * Fills Skills rows whose Kind is Skill or Plugin and whose Source points at GitHub.
- *
- * From SKILL.md or .claude-plugin/plugin.json: Description and Version, and Slug when empty.
- * From the repo: GitHub (the repo link), Domain (its homepage), Stars, Agents (from root config files such as .claude-plugin or .codex-plugin),
- * and Marketplace for plugins when empty. The page icon is never touched.
- * A row is written only when one of those values differs.
- */
-export async function syncSkills(env: Env): Promise<void> {
-  if (!env.SKILLS_DATA_SOURCE_ID) return;
-  if (!env.GITHUB_TOKEN) {
-    console.error("skills sync skipped: GITHUB_TOKEN is not set");
-    return;
-  }
-  const notion = notionClient(env);
-  const targets = (await queryAll(notion, env.SKILLS_DATA_SOURCE_ID))
-    .map(targetOf)
-    .filter((t): t is Target => t !== undefined)
-    .slice(0, MAX_ROWS);
-  if (targets.length === 0) return;
-
-  // One query for every row; each value is a variable, so text typed in Notion cannot change the query.
+/** One GraphQL query for every target; each value is a variable, so text typed in Notion cannot change the query. */
+async function fetchRepos(token: string, targets: Target[]) {
   const variables: Record<string, unknown> = {};
   const defs: string[] = [];
   const parts: string[] = [];
@@ -187,58 +167,111 @@ export async function syncSkills(env: Env): Promise<void> {
     );
   });
   const data = await graphql<Record<string, FoundRepo | null>>(
-    env.GITHUB_TOKEN,
+    token,
     `query(${defs.join(", ")}) {\n${parts.join("\n")}\n}`,
     variables,
   );
+  return targets.map((_, i) => data[`s${i}`] ?? null);
+}
+
+type Properties = Parameters<Client["pages"]["update"]>[0]["properties"];
+
+/**
+ * The columns to write on a row, or undefined when its manifest is not found.
+ *
+ * With force, every synced value is written even when it already matches; Slug and Marketplace still fill only when empty,
+ * and Agents only when some agent is detected, so values you typed stay.
+ */
+function skillProperties(
+  t: Target,
+  repo: FoundRepo | null,
+  force: boolean,
+): Properties | undefined {
+  if (!repo) return undefined;
+  const j = t.folders.findIndex((_, k) => repo[`f${k}`]?.text);
+  const manifest = repo[`f${j}`]?.text;
+  if (j < 0 || !manifest) return undefined;
+  const agents = agentsOf(repo.root?.entries.map((e) => e.name) ?? []);
+  const meta = t.kind === "Skill" ? frontmatter(manifest) : pluginManifest(manifest);
+  const marketplace = t.kind === "Plugin" ? marketplaceName(repo.m?.text) : undefined;
+
+  const props = t.page.properties;
+  const properties: Record<string, unknown> = {};
+  const setText = (name: string, value: string | undefined, onlyWhenEmpty = false) => {
+    if (!value) return;
+    const current = text(props[name]).trim();
+    if (onlyWhenEmpty ? !current : force || current !== value.slice(0, 2000))
+      properties[name] = richText(value);
+  };
+  setText("Description", meta.description);
+  setText("Version", meta.version);
+  setText("Slug", meta.name, true);
+  setText("Marketplace", marketplace, true);
+  if (props["GitHub"]?.type === "url" && (force || props["GitHub"].url !== repo.url)) {
+    properties["GitHub"] = { url: repo.url };
+  }
+  const domain = repo.homepageUrl || null;
+  if (props["Domain"]?.type === "url" && (force || props["Domain"].url !== domain)) {
+    properties["Domain"] = { url: domain };
+  }
+  // Only written when some agent is detected, so agents you pick by hand for a bare repo stay.
+  const current = props["Agents"]?.type === "multi_select" ? props["Agents"].multi_select : [];
+  const have = current.map((o) => o.name).sort();
+  if (agents.length > 0 && (force || have.join() !== agents.join())) {
+    properties["Agents"] = { multi_select: agents.map((name) => ({ name })) };
+  }
+  if (
+    props["Stars"]?.type === "number" &&
+    (force || props["Stars"].number !== repo.stargazerCount)
+  ) {
+    properties["Stars"] = { number: repo.stargazerCount };
+  }
+  return properties as Properties;
+}
+
+/**
+ * Fills Skills rows whose Kind is Skill or Plugin and whose Source points at GitHub.
+ *
+ * From SKILL.md or .claude-plugin/plugin.json: Description and Version, and Slug when empty.
+ * From the repo: GitHub (the repo link), Domain (its homepage), Stars, Agents (from root config files such as .claude-plugin or .codex-plugin),
+ * and Marketplace for plugins when empty. The page icon is never touched.
+ * A row is written only when one of those values differs.
+ */
+export async function syncSkills(env: Env): Promise<void> {
+  if (!env.SKILLS_DATA_SOURCE_ID) return;
+  if (!env.GITHUB_TOKEN) {
+    console.error("skills sync skipped: GITHUB_TOKEN is not set");
+    return;
+  }
+  const notion = notionClient(env);
+  const targets = (await queryAll(notion, env.SKILLS_DATA_SOURCE_ID))
+    .map(targetOf)
+    .filter((t): t is Target => t !== undefined)
+    .slice(0, MAX_ROWS);
+  if (targets.length === 0) return;
+  const repos = await fetchRepos(env.GITHUB_TOKEN, targets);
 
   const write = throttle(334);
   let budget = WRITE_BUDGET;
   for (const [i, t] of targets.entries()) {
-    const repo = data[`s${i}`];
-    if (!repo) continue;
-    const j = t.folders.findIndex((_, k) => repo[`f${k}`]?.text);
-    const manifest = repo[`f${j}`]?.text;
-    if (j < 0 || !manifest) continue;
-    const agents = agentsOf(repo.root?.entries.map((e) => e.name) ?? []);
-    const meta = t.kind === "Skill" ? frontmatter(manifest) : pluginManifest(manifest);
-    const marketplace = t.kind === "Plugin" ? marketplaceName(repo.m?.text) : undefined;
-
-    const props = t.page.properties;
-    const properties: Record<string, unknown> = {};
-    const setText = (name: string, value: string | undefined, onlyWhenEmpty = false) => {
-      if (!value) return;
-      const current = text(props[name]).trim();
-      if (onlyWhenEmpty ? !current : current !== value.slice(0, 2000))
-        properties[name] = richText(value);
-    };
-    setText("Description", meta.description);
-    setText("Version", meta.version);
-    setText("Slug", meta.name, true);
-    setText("Marketplace", marketplace, true);
-    if (props["GitHub"]?.type === "url" && props["GitHub"].url !== repo.url) {
-      properties["GitHub"] = { url: repo.url };
-    }
-    const domain = repo.homepageUrl || null;
-    if (props["Domain"]?.type === "url" && props["Domain"].url !== domain) {
-      properties["Domain"] = { url: domain };
-    }
-    // Only written when some agent is detected, so agents you pick by hand for a bare repo stay.
-    const current = props["Agents"]?.type === "multi_select" ? props["Agents"].multi_select : [];
-    const have = current.map((o) => o.name).sort();
-    if (agents.length > 0 && have.join() !== agents.join()) {
-      properties["Agents"] = { multi_select: agents.map((name) => ({ name })) };
-    }
-    if (props["Stars"]?.type === "number" && props["Stars"].number !== repo.stargazerCount) {
-      properties["Stars"] = { number: repo.stargazerCount };
-    }
-    if (Object.keys(properties).length === 0) continue;
+    const properties = skillProperties(t, repos[i] ?? null, false);
+    if (!properties || Object.keys(properties).length === 0) continue;
     if (budget-- <= 0) break;
-    await write(() =>
-      notion.pages.update({
-        page_id: t.page.id,
-        properties: properties as Parameters<typeof notion.pages.update>[0]["properties"],
-      }),
-    ).catch(logFailure);
+    await write(() => notion.pages.update({ page_id: t.page.id, properties })).catch(logFailure);
   }
+}
+
+/**
+ * Syncs one Skills row now, for the sync button: writes every synced value without comparing.
+ *
+ * Returns false when the row is not a GitHub-sourced Skill or Plugin, or its manifest is not found.
+ */
+export async function syncSkillPage(env: Env, page: PageObjectResponse): Promise<boolean> {
+  const target = targetOf(page);
+  if (!env.GITHUB_TOKEN || !target) return false;
+  const [repo] = await fetchRepos(env.GITHUB_TOKEN, [target]);
+  const properties = skillProperties(target, repo ?? null, true);
+  if (!properties) return false;
+  await notionClient(env).pages.update({ page_id: page.id, properties });
+  return true;
 }

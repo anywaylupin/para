@@ -1,4 +1,4 @@
-import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { syncRepos, type Repo } from "../src/repos";
 import { handleSync } from "../src/sync";
@@ -76,7 +76,10 @@ function fakeApis(graphqlErrors = false) {
       return new Response(new Blob(["png"], { type: "image/png" }));
     }
     if (url.hostname === "api.github.com") {
-      const { query } = await request.json<{ query: string }>();
+      const { query, variables } = await request.json<{
+        query: string;
+        variables: Record<string, string>;
+      }>();
       if (graphqlErrors) return Response.json({ errors: [{ type: "RATE_LIMITED" }] });
       if (query.includes("viewer")) {
         return Response.json({
@@ -94,6 +97,7 @@ function fakeApis(graphqlErrors = false) {
           },
         });
       }
+      if (variables["rn0"] === "site") return Response.json({ data: { r0: repo("acme/site") } });
       return Response.json({ data: { r0: null }, errors: [{ type: "NOT_FOUND" }] });
     }
     const source = /\/data_sources\/([^/]+)\/query/.exec(url.pathname)?.[1];
@@ -240,20 +244,36 @@ describe("syncRepos", () => {
 });
 
 describe("sync route on a Repos row", () => {
-  it("runs the repo sync", async () => {
-    fakeApis();
-    const ctx = createExecutionContext();
-    const res = await handleSync(
+  const click = () =>
+    handleSync(
       new Request("https://para.test/sync", {
         method: "POST",
         headers: { "x-para-key": "test-sync-secret" },
         body: JSON.stringify({ page_id: "1f2e3d4c-5b6a-4789-8abc-def012345678" }),
       }),
       env,
-      ctx,
+      createExecutionContext(),
     );
+
+  it("writes the clicked row before answering, even when nothing changed", async () => {
+    const calls = fakeApis();
+    const res = await click();
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ source: "repos" });
-    await waitOnExecutionContext(ctx);
+    expect(await res.json()).toMatchObject({ synced: "page-site", source: "repos" });
+    const written = await writes(calls);
+    expect(written.map((w) => w.path)).toEqual(["/v1/pages/page-site"]);
+    expect(written[0]?.body).toMatchObject({
+      properties: {
+        Stars: { number: 7 },
+        Description: { rich_text: [{ text: { content: "A site" } }] },
+      },
+    });
+    // Only the clicked row: no full data source query.
+    expect(calls.some((c) => c.url.includes("/query"))).toBe(false);
+  });
+
+  it("answers 502 when GitHub fails", async () => {
+    fakeApis(true);
+    expect((await click()).status).toBe(502);
   });
 });

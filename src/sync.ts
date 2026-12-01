@@ -1,7 +1,7 @@
 import type { Env } from "./env";
-import { notionClient, retrievePage, sameId, toRow } from "./notion";
-import { syncRepos } from "./repos";
-import { syncSkills } from "./skills";
+import { logFailure, notionClient, retrievePage, sameId, toRow } from "./notion";
+import { syncRepoPage } from "./repos";
+import { syncSkillPage } from "./skills";
 import { syncRow } from "./run";
 
 /** Compares in constant time so response timing never leaks how much of the key matched. */
@@ -27,8 +27,8 @@ function pageIdFrom(body: unknown): string | undefined {
 /**
  * Handles `POST /sync`: syncs the page's data source now instead of waiting for its cron turn.
  *
- * An Infra row is checked on its own; a Repos row runs the whole repo sync, which costs about the same.
- * The work runs after the response because Notion button webhooks expect a quick answer and an http check can take 20 s.
+ * A Repos or Skills row is synced on its own and written before the response, with no change check.
+ * An Infra row is checked after the response, because an http check can take 20 s and Notion button webhooks expect a quick answer.
  * Without SYNC_SECRET the route answers 404, so the endpoint is off until you opt in.
  * The parent check stops a valid caller from pointing PARA at another page the connection can see.
  */
@@ -47,13 +47,21 @@ export async function handleSync(
   }
   const found = await retrievePage(notionClient(env), pageId);
   const source = found?.dataSourceId;
-  if (sameId(source, env.REPOS_DATA_SOURCE_ID)) {
-    ctx.waitUntil(syncRepos(env));
-    return Response.json({ syncing: pageId, source: "repos" }, { status: 200 });
-  }
-  if (sameId(source, env.SKILLS_DATA_SOURCE_ID)) {
-    ctx.waitUntil(syncSkills(env));
-    return Response.json({ syncing: pageId, source: "skills" }, { status: 200 });
+  // Repos and Skills rows are written before the response, so the page shows new values as soon as the button finishes.
+  const page = found?.page;
+  const pageSync = sameId(source, env.REPOS_DATA_SOURCE_ID)
+    ? { name: "repos", run: syncRepoPage }
+    : sameId(source, env.SKILLS_DATA_SOURCE_ID)
+      ? { name: "skills", run: syncSkillPage }
+      : undefined;
+  if (page && pageSync) {
+    const ok = await pageSync.run(env, page).catch((error: unknown) => {
+      logFailure(error);
+      return undefined;
+    });
+    if (ok === undefined) return Response.json({ error: "Sync failed" }, { status: 502 });
+    if (!ok) return Response.json({ error: "Row has no GitHub source to sync" }, { status: 422 });
+    return Response.json({ synced: page.id, source: pageSync.name }, { status: 200 });
   }
   const row = found && sameId(source, env.INFRA_DATA_SOURCE_ID) ? toRow(found.page) : undefined;
   if (!row) return Response.json({ error: "No syncable row with that id" }, { status: 404 });
