@@ -62,6 +62,7 @@ export function agentsOf(entries: string[]): string[] {
 
 interface FoundRepo {
   url: string;
+  owner: { avatarUrl: string };
   homepageUrl: string | null;
   stargazerCount: number;
   defaultBranchRef: { name: string } | null;
@@ -163,7 +164,7 @@ async function fetchRepos(token: string, targets: Target[]) {
       files.push(`m: object(expression: $m${i}) { ... on Blob { text } }`);
     }
     parts.push(
-      `s${i}: repository(owner: $o${i}, name: $n${i}) { url homepageUrl stargazerCount defaultBranchRef { name } root: object(expression: $r${i}) { ... on Tree { entries { name } } } ${files.join(" ")} }`,
+      `s${i}: repository(owner: $o${i}, name: $n${i}) { url homepageUrl stargazerCount owner { avatarUrl } defaultBranchRef { name } root: object(expression: $r${i}) { ... on Tree { entries { name } } } ${files.join(" ")} }`,
     );
   });
   const data = await graphql<Record<string, FoundRepo | null>>(
@@ -175,6 +176,23 @@ async function fetchRepos(token: string, targets: Target[]) {
 }
 
 type Properties = Parameters<Client["pages"]["update"]>[0]["properties"];
+
+const AVATAR = "https://avatars.githubusercontent.com/";
+
+/**
+ * The owner's avatar when the page has no icon or holds an avatar sync set; undefined when the icon is yours or already matches.
+ *
+ * With force, a sync-owned avatar is rewritten even when it matches.
+ */
+function skillIcon(page: PageObjectResponse, repo: FoundRepo, force: boolean) {
+  const current = page.icon;
+  const url = repo.owner.avatarUrl;
+  if (current && !(current.type === "external" && current.external.url.startsWith(AVATAR))) {
+    return undefined;
+  }
+  if (!force && current?.type === "external" && current.external.url === url) return undefined;
+  return { type: "external" as const, external: { url } };
+}
 
 /**
  * The columns to write on a row, or undefined when its manifest is not found.
@@ -234,7 +252,7 @@ function skillProperties(
  *
  * From SKILL.md or .claude-plugin/plugin.json: Description and Version, and Slug when empty.
  * From the repo: GitHub (the repo link), Domain (its homepage), Stars, Agents (from root config files such as .claude-plugin or .codex-plugin),
- * and Marketplace for plugins when empty. The page icon is never touched.
+ * Marketplace for plugins when empty, and the owner's avatar as the page icon unless you picked another icon.
  * A row is written only when one of those values differs.
  */
 export async function syncSkills(env: Env): Promise<void> {
@@ -254,10 +272,15 @@ export async function syncSkills(env: Env): Promise<void> {
   const write = throttle(334);
   let budget = WRITE_BUDGET;
   for (const [i, t] of targets.entries()) {
-    const properties = skillProperties(t, repos[i] ?? null, false);
-    if (!properties || Object.keys(properties).length === 0) continue;
+    const repo = repos[i] ?? null;
+    const properties = skillProperties(t, repo, false);
+    if (!repo || !properties) continue;
+    const icon = skillIcon(t.page, repo, false);
+    if (Object.keys(properties).length === 0 && !icon) continue;
     if (budget-- <= 0) break;
-    await write(() => notion.pages.update({ page_id: t.page.id, properties })).catch(logFailure);
+    await write(() =>
+      notion.pages.update({ page_id: t.page.id, ...(icon && { icon }), properties }),
+    ).catch(logFailure);
   }
 }
 
@@ -271,7 +294,8 @@ export async function syncSkillPage(env: Env, page: PageObjectResponse): Promise
   if (!env.GITHUB_TOKEN || !target) return false;
   const [repo] = await fetchRepos(env.GITHUB_TOKEN, [target]);
   const properties = skillProperties(target, repo ?? null, true);
-  if (!properties) return false;
-  await notionClient(env).pages.update({ page_id: page.id, properties });
+  if (!repo || !properties) return false;
+  const icon = skillIcon(page, repo, true);
+  await notionClient(env).pages.update({ page_id: page.id, ...(icon && { icon }), properties });
   return true;
 }

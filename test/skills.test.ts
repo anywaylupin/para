@@ -59,6 +59,7 @@ function fakeApis(rows: unknown[]) {
             url: "https://github.com/acme/agent-skills",
             homepageUrl: null,
             stargazerCount: 12,
+            owner: { avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4" },
             root: { entries: [{ name: "skills" }, { name: "README.md" }] },
             defaultBranchRef: { name: "main" },
             f0: null,
@@ -70,6 +71,7 @@ function fakeApis(rows: unknown[]) {
             url: "https://github.com/acme/ponytail",
             homepageUrl: "https://ponytail.dev",
             stargazerCount: 7,
+            owner: { avatarUrl: "https://avatars.githubusercontent.com/u/2?v=4" },
             root: {
               entries: [
                 { name: ".claude-plugin" },
@@ -192,8 +194,13 @@ describe("syncSkills", () => {
     const written = await patches(calls);
     expect(written.map((w) => w.path)).toEqual(["/v1/pages/skill-1", "/v1/pages/plugin-1"]);
 
-    // The page icon is never written.
-    expect(written[0]?.body).not.toHaveProperty("icon");
+    // A page with no icon gets the owner's avatar.
+    expect(written[0]?.body).toMatchObject({
+      icon: {
+        type: "external",
+        external: { url: "https://avatars.githubusercontent.com/u/1?v=4" },
+      },
+    });
     expect(written[0]?.body).toMatchObject({
       properties: {
         Description: { rich_text: [{ text: { content: "Build distinctive interfaces" } }] },
@@ -241,6 +248,28 @@ describe("syncSkills", () => {
     const calls = fakeApis([current]);
     await syncSkills(env);
     expect(await patches(calls)).toHaveLength(0);
+  });
+
+  it("replaces an old avatar but keeps an icon you picked", async () => {
+    const avatar = (url: string) => ({ type: "external", external: { url } });
+    const matching = (id: string, icon: unknown) => {
+      const r = row(id, { source: "acme/agent-skills", slug: "frontend-design", icon });
+      r.properties.Description = rt("Build distinctive interfaces");
+      r.properties.GitHub.url = "https://github.com/acme/agent-skills";
+      r.properties.Stars.number = 12;
+      return r;
+    };
+    // One row per run, since the fake answers only alias s0 with this repo.
+    const run = async (icon: unknown) => {
+      const calls = fakeApis([matching("skill-1", icon)]);
+      await syncSkills(env);
+      return patches(calls);
+    };
+    const fresh = avatar("https://avatars.githubusercontent.com/u/1?v=4");
+    const stale = await run(avatar("https://avatars.githubusercontent.com/u/9?v=4"));
+    expect(stale.map((w) => w.body["icon"])).toEqual([fresh]);
+    expect(await run(fresh)).toHaveLength(0);
+    expect(await run(avatar("https://example.com/logo.png"))).toHaveLength(0);
   });
 
   it("does nothing without SKILLS_DATA_SOURCE_ID", async () => {
